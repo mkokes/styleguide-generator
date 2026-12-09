@@ -43,6 +43,7 @@ directories against it.
 | `create_styleguide`                                    | Brief → complete guide, contrast repaired, returns a guide id. Pass `base` to fork an existing guide.                       |
 | `update_styleguide`                                    | Change part of a guide; contrast is re-repaired.                                                                            |
 | `import_project`                                       | Load a `.styleguide.json` exported from the web app.                                                                        |
+| `replace_guide`                                        | Save a whole edited guide JSON back (roles, per-step overrides, component notes).                                           |
 | `list_styleguides` / `get_guide` / `delete_styleguide` | Session inventory, raw JSON, forget.                                                                                        |
 | `read_styleguide`                                      | The generated `STYLEGUIDE.md` — the file a coding agent follows.                                                            |
 | `get_file`                                             | One output: `tokens.css`, `tailwind`, `tokens.json` (DTCG).                                                                 |
@@ -71,11 +72,16 @@ session, `write_files` with `projectFile: true` saves a `.styleguide.json` the w
   radius/density words) are accepted as loose strings and reported back as warnings, so the agent gets
   a usable guide plus a correction. Values with a fixed domain (WCAG target, Tailwind mode) are enums
   and are rejected by the SDK before the handler runs.
-- **Contrast is repaired, not just reported.** Failing foreground roles move to the nearest passing
-  step; when the pair is `onPrimary` on `primary`, the fill moves instead, so a very light brand colour
-  keeps its identity and the text on it changes.
-- **Guides are untrusted input.** `import_project` runs everything through `normalizeGuide`, the same
-  path used for share links, and generated code is sanitized by `commentSafe` / `cssValueSafe`.
+- **Contrast is repaired, not just reported.** Failing roles are grouped by role, so one move satisfies
+  every failing pair for that role. A foreground moves to the nearest passing step of its palette colour;
+  for `onPrimary`/`primary` the fill moves instead, so a very light brand colour keeps its identity and
+  the text on it changes. When nothing can move (a role is literally `white` or `black`), the remaining
+  failures are reported instead of claiming a clean guide.
+- **Guides are untrusted input.** `import_project` and `replace_guide` run everything through
+  `normalizeGuide`, the same path used for share links, and generated code is sanitized by
+  `commentSafe` / `cssValueSafe`. The preview escapes guide text for HTML, restricts palette overrides
+  to a CSS-safe character set before they enter a style attribute, and strips angle brackets from the
+  embedded stylesheet, so a hostile guide cannot inject markup.
 - **No backend, no network.** Fonts come from the committed snapshot; nothing is fetched at runtime.
 
 ## Layout

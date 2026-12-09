@@ -20,23 +20,35 @@ export interface RoleFix {
   role: RoleKey;
   from: ColorRef;
   to: ColorRef;
+  /** The pairs this move was chosen to satisfy. */
   reason: string;
 }
 
-/** Moves `bg` along its own scale until `fgHex` passes `required` against it. */
-export function suggestBgRef(
-  bg: ColorRef,
-  fgHex: string,
-  required: number,
+/** One requirement a role's colour must meet: at least `ratio` against `against`. */
+export interface Requirement {
+  against: string;
+  ratio: number;
+  label: string;
+}
+
+/**
+ * The nearest step of `ref`'s own scale that satisfies every requirement at once, so a role with two
+ * failing pairs lands on one step that fixes both instead of alternating between them.
+ */
+export function nearestPassingRef(
+  ref: ColorRef,
+  requirements: Requirement[],
   scales: Scales,
 ): ColorRef | null {
-  const parsed = parseRef(bg);
+  const parsed = parseRef(ref);
   if (!parsed) return null;
   const from = SCALE_STEPS.indexOf(parsed.step);
   const byDistance = [...SCALE_STEPS].sort(
     (a, b) => Math.abs(SCALE_STEPS.indexOf(a) - from) - Math.abs(SCALE_STEPS.indexOf(b) - from),
   );
-  const step = byDistance.find((s) => contrast(fgHex, scales[parsed.color][s]) >= required);
+  const step = byDistance.find((s) =>
+    requirements.every((r) => contrast(scales[parsed.color][s], r.against) >= r.ratio),
+  );
   return step === undefined ? null : (`${parsed.color}-${step}` as ColorRef);
 }
 
@@ -49,9 +61,11 @@ function roleHex(guide: Guide, mode: Mode, role: RoleKey, scales: Scales): strin
 }
 
 /**
- * Repairs semantic roles until every contrast pair passes: a failing foreground moves to the nearest
- * passing step, and for `onPrimary` on `primary` the fill moves instead, so a light brand colour keeps
- * its identity and the text on top of it changes.
+ * Repairs semantic roles until every contrast pair passes. Requirements are grouped per role, so one
+ * move satisfies all of that role's failing pairs. A foreground moves to a passing step of its own
+ * palette colour; for `onPrimary` on `primary` the fill moves instead, so a light brand colour keeps
+ * its identity and the text on top of it changes. Stops when nothing can move (a role is literally
+ * white or black) and returns what is still failing.
  */
 export function fixContrast(
   guide: Guide,
@@ -63,29 +77,44 @@ export function fixContrast(
   for (let pass = 0; pass < maxPasses; pass++) {
     const failing = checkContrast(next).filter((c) => !c.pass);
     if (failing.length === 0) break;
+
     const scales = buildScales(next.colors);
-    let changed = false;
+    const groups = new Map<
+      string,
+      { mode: Mode; role: RoleKey; requirements: Requirement[]; labels: string[] }
+    >();
 
     for (const check of failing) {
-      const required = requiredRatio(check.kind, next.accessibility.target);
+      const ratio = requiredRatio(check.kind, next.accessibility.target);
       const onPrimary = check.fg === "onPrimary" && check.bg === "primary";
       const role = onPrimary ? check.bg : check.fg;
-      const from = next.colors.roles[check.mode][role];
-      const to = onPrimary
-        ? suggestBgRef(from, roleHex(next, check.mode, check.fg, scales), required, scales)
-        : check.suggestion;
+      const key = `${check.mode}|${role}`;
+      const group = groups.get(key) ?? { mode: check.mode, role, requirements: [], labels: [] };
+      group.requirements.push({
+        against: roleHex(next, check.mode, onPrimary ? check.fg : check.bg, scales),
+        ratio,
+        label: `${check.fg} on ${check.bg} needs ${ratio}:1`,
+      });
+      groups.set(key, group);
+    }
+
+    let changed = false;
+    for (const group of groups.values()) {
+      const from = next.colors.roles[group.mode][group.role];
+      const to = nearestPassingRef(from, group.requirements, scales);
       if (!to || to === from) continue;
-      next.colors.roles[check.mode] = { ...next.colors.roles[check.mode], [role]: to };
+      next.colors.roles[group.mode] = { ...next.colors.roles[group.mode], [group.role]: to };
       fixes.push({
-        mode: check.mode,
-        role,
+        mode: group.mode,
+        role: group.role,
         from,
         to,
-        reason: `${check.fg} on ${check.bg} needed ${required}:1 for WCAG ${next.accessibility.target}`,
+        reason: `WCAG ${next.accessibility.target}: ${group.labels.join("; ")}`,
       });
       changed = true;
     }
 
+    // Nothing could move, so another pass would repeat the same work.
     if (!changed) break;
   }
 

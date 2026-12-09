@@ -49,6 +49,7 @@ try {
       "list_styleguides",
       "preview",
       "read_styleguide",
+      "replace_guide",
       "search_fonts",
       "update_styleguide",
       "write_files",
@@ -208,6 +209,58 @@ try {
     assert.ok(err.content);
   });
 
+  await step("applies a requested preset on update, and lets empty values clear text", async () => {
+    const created = textOf(
+      await client.callTool({
+        name: "create_styleguide",
+        arguments: { name: "Update Target", preset: "corporate", description: "Original copy." },
+      }),
+    );
+    const upId = created.match(/^id: (.+)$/m)[1];
+    await client.callTool({
+      name: "update_styleguide",
+      arguments: { id: upId, brief: { preset: "minimal", description: "" } },
+    });
+    const after = JSON.parse(
+      textOf(await client.callTool({ name: "get_guide", arguments: { id: upId } })),
+    );
+    // The preset's typography and radius landed…
+    assert.equal(after.typography.heading.name, "Inter");
+    assert.equal(after.layout.radius.md, 4);
+    // …and an explicit empty string cleared the description.
+    assert.equal(after.basics.description, "");
+  });
+
+  await step("saves an edited guide JSON with replace_guide", async () => {
+    const edited = JSON.parse(
+      textOf(await client.callTool({ name: "get_guide", arguments: { id } })),
+    );
+    edited.colors.roles.light.textMuted = "neutral-200";
+    edited.components.notes.button = "Pill shaped.";
+    const saved = textOf(
+      await client.callTool({ name: "replace_guide", arguments: { id, guide: edited } }),
+    );
+    assert.match(saved, /Saved guide/);
+    assert.match(saved, /Contrast repair moved/);
+    const after = JSON.parse(
+      textOf(await client.callTool({ name: "get_guide", arguments: { id } })),
+    );
+    assert.equal(after.components.notes.button, "Pill shaped.");
+    assert.notEqual(after.colors.roles.light.textMuted, "neutral-200");
+  });
+
+  await step("preserves spaces in a target directory", async () => {
+    const tmp = await mkdtemp(path.join(tmpdir(), "sg-mcp-"));
+    try {
+      const dir = path.join(tmp, "client  assets");
+      const out = textOf(await client.callTool({ name: "write_files", arguments: { id, dir } }));
+      assert.ok(out.includes(dir), "the exact directory is echoed back");
+      assert.ok((await readdir(dir)).includes("STYLEGUIDE.md"));
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
   await step("turns outputs off and explains a missing file", async () => {
     const tmp = await mkdtemp(path.join(tmpdir(), "sg-mcp-"));
     try {
@@ -254,6 +307,45 @@ try {
     assert.match(html, /^<!doctype html>/);
     assert.match(html, /var\(--color-primary\)/);
     assert.match(html, /Casserollers sample page/);
+    // No unresolved hover token: the hover state must not emit var(--color-#hex).
+    assert.equal(/var\(--color-#/.test(html), false);
+    // h2 uses the shared element step, so its size matches the 3xl step the type-scale section prints.
+    const h2Size = html.match(/h2 \{[^}]*font-size: ([\d.]+)px/)[1];
+    const guide = JSON.parse(
+      textOf(await client.callTool({ name: "get_guide", arguments: { id } })),
+    );
+    assert.ok(guide);
+    assert.match(html, /h2 → 3xl/);
+    assert.ok(Number(h2Size) > 0);
+  });
+
+  await step("never lets a guide inject markup into the preview", async () => {
+    const hostile = JSON.parse(
+      textOf(await client.callTool({ name: "get_guide", arguments: { id } })),
+    );
+    hostile.basics.name = "alert(1)</style><script>alert(1)</script>";
+    hostile.colors.overrides = { secondary: { 500: 'red"></span><img src=x onerror="alert(1)' } };
+    hostile.colors.roles.light.border = "secondary-500";
+    hostile.colors.roles.dark.border = "secondary-500";
+    const imported = textOf(
+      await client.callTool({
+        name: "import_project",
+        arguments: {
+          json: JSON.stringify({ app: "styleguide-generator", version: 1, guide: hostile }),
+        },
+      }),
+    );
+    const hostileId = imported.match(/guide ([a-z0-9]+)\./)[1];
+    const html = textOf(await client.callTool({ name: "preview", arguments: { id: hostileId } }));
+    assert.equal(/<script/i.test(html), false, "no script tag survives");
+    assert.equal(html.split("</style>").length, 2, "exactly one style element closes");
+    // The palette override only ever reaches CSS, where angle brackets are stripped; the body has no
+    // handler and the name is escaped on every HTML path.
+    const body = html.slice(html.indexOf("</style>"));
+    assert.equal(/onerror=/i.test(body), false, "no event handler reaches the markup");
+    assert.equal(/<img/i.test(body), false, "no injected element reaches the markup");
+    assert.match(html, /&lt;\/style&gt;/);
+    assert.match(html, /<h1>alert\(1\)&lt;\/style&gt;/);
   });
 
   await step("audits hand-written markup against the guide", async () => {
@@ -261,6 +353,7 @@ try {
       "h1 { color: #ff0000; font-size: 32px; font-family: Comic Sans MS, cursive; }",
       ".card { padding: 12px; margin: 3px; background: var(--color-primary-600); }",
       ".fine { padding: 0px; color: var(--color-text); }",
+      ".edge { margin: 0px 10px; font-family: var(--font-body); }",
     ].join("\n");
     const out = textOf(await client.callTool({ name: "audit_site", arguments: { id, code } }));
     assert.match(out, /hardcoded colour #ff0000/);
@@ -268,13 +361,44 @@ try {
     assert.match(out, /font "Comic Sans MS" is not in this guide/);
     assert.match(out, /spacing in px/);
     assert.match(out, /raw palette step/);
-    const clean = textOf(
+    // A var(--font-…) reference is the guide's own token, not a foreign family.
+    assert.equal(/var\(--font-body\)/.test(out), false);
+    // Only the nonzero half of "0px 10px" is reported, and it is reported once.
+    assert.equal((out.match(/line 4/g) ?? []).length, 1);
+
+    for (const clean of [
+      ".card { padding: var(--space-3); color: var(--color-text); }",
+      ".fine { padding: 0px; margin: 0; }",
+      "--color-primary-600: #4f46e5;",
+    ]) {
+      const none = textOf(
+        await client.callTool({ name: "audit_site", arguments: { id, code: clean } }),
+      );
+      assert.match(none, /No violations/, `should be clean: ${clean}`);
+    }
+  });
+
+  await step("repairs a role that fails two pairs with one stable step", async () => {
+    const two = JSON.parse(textOf(await client.callTool({ name: "get_guide", arguments: { id } })));
+    // textMuted fails against both bg and surface; repair must settle, not oscillate.
+    two.colors.roles.light.textMuted = "neutral-100";
+    const imported = textOf(
       await client.callTool({
-        name: "audit_site",
-        arguments: { id, code: ".card { padding: var(--space-3); color: var(--color-text); }" },
+        name: "import_project",
+        arguments: {
+          json: JSON.stringify({ app: "styleguide-generator", version: 1, guide: two }),
+        },
       }),
     );
-    assert.match(clean, /No violations/);
+    const twoId = imported.match(/guide ([a-z0-9]+)\./)[1];
+    const fixed = textOf(
+      await client.callTool({ name: "check_contrast", arguments: { id: twoId, fix: true } }),
+    );
+    assert.match(fixed, /Repaired:/);
+    assert.equal(/FAIL/.test(fixed), false);
+    // One move covers both pairs, so textMuted appears once in the repair list.
+    const repairs = fixed.split("\n").find((l) => l.startsWith("Repaired:")) ?? "";
+    assert.equal((repairs.match(/textMuted/g) ?? []).length, 1);
   });
 
   await step("forks a guide, changes one thing, and keeps the id stable", async () => {

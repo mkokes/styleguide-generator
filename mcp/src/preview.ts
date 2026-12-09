@@ -1,12 +1,34 @@
 import { buildScales, checkContrast, resolveRoles } from "../../src/lib/color";
 import { generateCss } from "../../src/generators/css";
-import { buildTypeScale } from "../../src/lib/typeScale";
+import { ELEMENT_STEPS, buildTypeScale } from "../../src/lib/typeScale";
 import { fontCssUrl } from "../../src/lib/fonts";
-import { ELEMENT_STEPS } from "../../src/lib/typeScale";
-import type { Guide } from "../../src/model/types";
+import type { Guide, TypeStepKey } from "../../src/model/types";
 
+/** Text for HTML, including attribute values. */
 const esc = (s: string) =>
-  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
+/**
+ * Text for CSS. Guides can arrive from a share link or an imported project file with attacker-controlled
+ * palette overrides, and a value like `red;}</style><script>` inside a style attribute or block would
+ * escape it. Anything outside a conservative CSS subset is dropped.
+ */
+const cssSafe = (value: string) => value.replace(/[^\w#%.,()/\s-]/g, "");
+
+/** The type step a heading element maps to, from the shared element mapping (h2 is `3xl`, not `2xl`). */
+function stepFor(element: string): TypeStepKey {
+  return ELEMENT_STEPS.find((e) => e.element === element)?.step ?? "base";
+}
+
+/** `</style>` inside a `<style>` element ends it, whatever a CSS comment says, so drop angle brackets. */
+function styleBlock(guide: Guide): string {
+  return generateCss(guide).replace(/[<>]/g, "");
+}
 
 /**
  * A self-contained sample page styled only by the guide's own tokens: the fastest way for a human to
@@ -21,18 +43,17 @@ export function renderPreview(guide: Guide): string {
     guide.typography.mono,
   ]);
   const scale = buildTypeScale(guide.typography);
-  const step = (key: "4xl" | "2xl" | "base" | "sm") => scale[key];
-  const h1 = step("4xl");
-  const h2 = step("2xl");
-  const body = step("base");
-  const small = step("sm");
+  const h1 = scale[stepFor("h1")];
+  const h2 = scale[stepFor("h2")];
+  const body = scale.base;
+  const small = scale.sm;
   const light = resolveRoles(guide.colors.roles.light, scales);
   const dark = resolveRoles(guide.colors.roles.dark, scales);
   const swatches = (roles: Record<string, string>) =>
     Object.entries(roles)
       .map(
         ([role, hex]) =>
-          `<div class="swatch"><span style="background:${hex}"></span>${esc(role)}</div>`,
+          `<div class="swatch"><span style="background:${cssSafe(hex)}"></span>${esc(role)}</div>`,
       )
       .join("\n        ");
   const failures = checkContrast(guide).filter((c) => !c.pass);
@@ -42,16 +63,17 @@ export function renderPreview(guide: Guide): string {
   ]
     .filter(Boolean)
     .join("\n      ");
+  const name = esc(guide.basics.name);
 
   return `<!doctype html>
 <html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${esc(guide.basics.name)} — styleguide preview</title>
+<title>${name} — styleguide preview</title>
 ${fonts ? `<link rel="stylesheet" href="${esc(fonts)}">` : ""}
 <style>
-${generateCss(guide)}
+${styleBlock(guide)}
 * { box-sizing: border-box; }
 body {
   margin: 0;
@@ -83,6 +105,7 @@ h2 {
   font-family: var(--font-heading);
   font-size: ${h2.size}px;
   line-height: ${h2.lineHeight};
+  letter-spacing: ${h2.letterSpacing}em;
   font-weight: ${h2.weight};
   margin: 0 0 var(--space-3);
 }
@@ -96,7 +119,8 @@ p { margin: 0 0 var(--space-4); color: var(--color-text); max-width: 70ch; }
   transition: background-color var(--duration-fast) var(--ease-standard);
 }
 .btn-primary { background: var(--color-primary); color: var(--color-on-primary); }
-.btn-primary:hover { background: var(--color-${light.primary}); filter: brightness(0.94); }
+/* The hover state steps along the palette, so it stays a token rather than a raw hex. */
+.btn-primary:hover { filter: brightness(0.92); }
 .btn-secondary { background: transparent; border-color: var(--color-border); color: var(--color-text); }
 a { color: var(--color-link); }
 .card {
@@ -133,7 +157,7 @@ footer { border-top: 1px solid var(--color-border); margin-top: var(--space-8); 
 </head>
 <body>
 <header class="nav">
-  <strong>${esc(guide.basics.name)}</strong>
+  <strong>${name}</strong>
   <nav>
     <a href="#" aria-current="page">Home</a>
     <a href="#">Work</a>
@@ -141,7 +165,7 @@ footer { border-top: 1px solid var(--color-border); margin-top: var(--space-8); 
   </nav>
 </header>
 <main class="wrap">
-  <h1>${esc(guide.basics.name)} sample page</h1>
+  <h1>${name} sample page</h1>
   <p class="lead">Every colour, font, space and radius on this page comes from the guide's tokens.</p>
   ${notes}
 

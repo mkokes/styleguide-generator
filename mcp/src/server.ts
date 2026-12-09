@@ -100,6 +100,15 @@ const briefSchema = z.object({
   tailwind: z.enum(["v4", "v3", "off"]).optional().describe("Tailwind output. Default v4."),
 });
 
+/** A filesystem path from a model: trimmed and bounded, but whitespace is preserved. */
+function cleanPath(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return value
+    .replace(/[\p{Cc}\u2028\u2029]+/gu, "")
+    .trim()
+    .slice(0, 400);
+}
+
 function text(value: string) {
   return { content: [{ type: "text" as const, text: value }] };
 }
@@ -226,12 +235,48 @@ server.registerTool(
   {
     title: "Get a guide as JSON",
     description:
-      "Return the full guide JSON for an id, including every token and role. Use it to inspect or diff a guide, or to edit the JSON and pass it back to update_styleguide.",
+      "Return the full guide JSON for an id, including every token and role. Use it to inspect or diff a guide, or to edit its JSON and save it back with replace_guide.",
     inputSchema: z.object({
       id: z.string().describe("Guide id from create_styleguide or list_styleguides."),
     }),
   },
   async ({ id }) => json(requireGuide(id)),
+);
+
+server.registerTool(
+  "replace_guide",
+  {
+    title: "Save an edited guide JSON",
+    description:
+      "Save a whole guide JSON back to a guide id. Use this when you edited the object from get_guide directly (for example to change a role reference, a per-step palette override or a component note, which the brief fields don't cover). The input is normalized like an imported project file, contrast is repaired, and the id stays the same.",
+    inputSchema: z.object({
+      id: z.string().describe("Guide id to overwrite."),
+      guide: z
+        .record(z.string(), z.unknown())
+        .describe("The full guide object, as returned by get_guide."),
+    }),
+  },
+  async ({ id, guide: raw }) => {
+    requireGuide(id);
+    const parsed = parseGuideInput(raw);
+    parsed.outputs = { ...parsed.outputs, markdown: true };
+    const fixed = fixContrast(parsed);
+    replaceGuide(id, { ...fixed.guide, updatedAt: Date.now() });
+    const fixes = formatFixes(fixed.fixes);
+    return text(
+      [
+        `Saved guide ${id}.`,
+        fixes.length > 0
+          ? `Contrast repair moved ${fixes.length} role reference${fixes.length === 1 ? "" : "s"}: ${fixes.join("; ")}`
+          : "All contrast pairs pass.",
+        fixed.remaining.length > 0
+          ? `${fixed.remaining.length} pair(s) still fail; call check_contrast to review.`
+          : "",
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
+  },
 );
 
 server.registerTool(
@@ -348,7 +393,7 @@ server.registerTool(
     const guide = requireGuide(id);
     const html = renderPreview(guide);
     if (!target) return text(html);
-    const file = path.resolve(cleanText(target, 400));
+    const file = path.resolve(cleanPath(target));
     await mkdir(path.dirname(file), { recursive: true });
     await writeFile(file, html, "utf8");
     return text(
@@ -397,7 +442,7 @@ server.registerTool(
     }
     // The id is the session handle; keep it stable across updates.
     replaceGuide(id, next);
-    const line = briefReport(result, id).split("\n");
+    const line = briefReport({ ...result, guide: next }, id).split("\n");
     return text(["Updated.", ...line.slice(1)].join("\n"));
   },
 );
@@ -428,7 +473,7 @@ server.registerTool(
   },
   async ({ id, dir, preview: withPreview, projectFile, stdout }) => {
     const guide = requireGuide(id);
-    const target = path.resolve(cleanText(dir, 400) || ".");
+    const target = path.resolve(cleanPath(dir) || ".");
     const files = filesFor(guide);
     const written: { path: string; bytes: number }[] = [];
     await mkdir(target, { recursive: true });
@@ -492,37 +537,47 @@ function auditCode(guide: Guide, code: string) {
       (n) => n.toLowerCase(),
     ),
   );
+  const GENERIC =
+    /^(system-ui|-apple-system|sans-serif|serif|monospace|ui-monospace|cursive|inherit|initial|unset|revert)$/;
   const findings: { line: number; message: string }[] = [];
+
   code.split("\n").forEach((raw, i) => {
     const line = i + 1;
-    const hexes = raw.match(/#[0-9a-f]{3,8}\b/gi) ?? [];
-    for (const hex of hexes) {
-      // Inside a generated token file this is expected; flag it in hand-written code.
-      findings.push({
-        line,
-        message: `hardcoded colour ${hex} — use var(--color-<role>) or a palette token`,
-      });
+    // A custom property declaration is where a raw value legitimately lives (tokens.css).
+    const declaresToken = /^\s*--[\w-]+\s*:/.test(raw);
+
+    if (!declaresToken) {
+      for (const hex of raw.match(/#[0-9a-f]{3,8}\b/gi) ?? []) {
+        findings.push({
+          line,
+          message: `hardcoded colour ${hex} — use var(--color-<role>) or a palette token`,
+        });
+      }
     }
+
     for (const px of raw.match(/(?:font-size:\s*|text-\[)\d+(?:\.\d+)?px/g) ?? []) {
       findings.push({ line, message: `hardcoded size "${px}" — use var(--text-<step>)` });
     }
-    for (const m of raw.match(/(?:padding|margin|gap|inset)\w*:\s*[^;{}]*\b\d+(?:\.\d+)?px/g) ??
-      []) {
-      if (!/0px/.test(m))
-        findings.push({ line, message: `spacing in px "${m.trim()}" — use var(--space-<n>)` });
+
+    for (const decl of raw.match(/(?:padding|margin|gap|inset)\w*:\s*[^;{}]+/g) ?? []) {
+      // Only a genuinely non-zero px value is a violation; "0px" and "0" are fine.
+      const values = (decl.match(/-?\d+(?:\.\d+)?px/g) ?? []).filter(
+        (v) => Number.parseFloat(v) !== 0,
+      );
+      if (values.length > 0) {
+        findings.push({
+          line,
+          message: `spacing in px "${decl.trim()}" — use var(--space-<n>)`,
+        });
+      }
     }
-    for (const fam of raw.match(/font-family:\s*([^;{}]+)/gi) ?? []) {
-      const named = fam
+
+    for (const decl of raw.match(/font-family:\s*([^;{}]+)/gi) ?? []) {
+      const named = decl
         .split(":")[1]!
         .split(",")
         .map((s) => s.trim().replace(/^['"]|['"]$/g, ""))
-        .filter(
-          (s) =>
-            s &&
-            !/^(system-ui|-apple-system|sans-serif|serif|monospace|ui-monospace|cursive|inherit)$/.test(
-              s,
-            ),
-        );
+        .filter((s) => s && !GENERIC.test(s) && !s.startsWith("var(--font-"));
       for (const name of named) {
         if (!families.has(name.toLowerCase())) {
           findings.push({
@@ -532,12 +587,16 @@ function auditCode(guide: Guide, code: string) {
         }
       }
     }
-    for (const role of raw.match(/var\(--color-(primary|success|warning|danger|info)-\d{2,3}\)/g) ??
-      []) {
-      findings.push({
-        line,
-        message: `${role} is a raw palette step — use the matching role, e.g. var(--color-primary)`,
-      });
+
+    if (!declaresToken) {
+      for (const role of raw.match(
+        /var\(--color-(primary|success|warning|danger|info)-\d{2,3}\)/g,
+      ) ?? []) {
+        findings.push({
+          line,
+          message: `${role} is a raw palette step — use the matching role, e.g. var(--color-primary)`,
+        });
+      }
     }
   });
   return findings;

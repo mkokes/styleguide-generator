@@ -16,10 +16,11 @@ const RADIUS: Record<string, Guide["layout"]["radius"]> = {
   pill: { none: 0, sm: 12, md: 24, lg: 32, xl: 40, full: 9999 },
 };
 
+// Every density keeps the small steps, because the preview and the component recipes use them.
 const DENSITY: Record<string, number[]> = {
   compact: [0, 1, 2, 3, 4, 5, 6, 8, 10, 12],
   comfortable: [0, 1, 2, 3, 4, 6, 8, 12, 16, 24],
-  spacious: [0, 2, 4, 6, 8, 12, 16, 20, 24, 32],
+  spacious: [0, 1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32],
 };
 
 export const PRESET_KEYS = ["blank", ...PRESETS.map((p) => p.key)];
@@ -124,34 +125,40 @@ function pick<T>(table: Record<string, T>, key: string): T | undefined {
 }
 
 /**
- * Applies a brief to a base guide (a fresh one by default) and repairs contrast. Any field the brief
- * leaves out keeps the base guide's value, so this doubles as a way to change one thing later.
+ * Applies a brief to a base guide (a fresh one by default) and repairs contrast. A field the brief
+ * omits keeps the base guide's value; a field it sends, even empty, replaces it, so an agent can
+ * clear text. `preset` re-applies that preset to the base guide before the explicit fields.
  */
 export function applyBrief(brief: Brief, base?: Guide): BriefResult {
   const warnings: string[] = [];
   const presetKey = cleanText(brief.preset, 20).toLowerCase();
   if (presetKey && !PRESET_KEYS.includes(presetKey)) {
     warnings.push(
-      `Unknown preset "${presetKey}"; the blank defaults were used. Known presets: ${PRESET_KEYS.join(", ")}.`,
+      `Unknown preset "${presetKey}"; it was ignored. Known presets: ${PRESET_KEYS.join(", ")}.`,
     );
   }
-  const guide = base
-    ? structuredClone(base)
-    : createGuide(PRESET_KEYS.includes(presetKey) ? presetKey : undefined);
+  const validPreset =
+    PRESET_KEYS.includes(presetKey) && presetKey !== "blank" ? presetKey : undefined;
+
+  let guide = base ? structuredClone(base) : createGuide(validPreset);
+  const preset = validPreset ? PRESETS.find((p) => p.key === validPreset) : undefined;
+  if (base && preset) guide = preset.apply(guide);
+
+  const text = (value: unknown, max: number, current: string) =>
+    value === undefined ? current : cleanText(value, max);
+  const list = (value: unknown, max: number, maxLength: number, current: string[]) =>
+    value === undefined ? current : cleanList(value, max, maxLength);
 
   guide.basics = {
     ...guide.basics,
-    name: cleanText(brief.name, 60) || guide.basics.name,
-    description: cleanText(brief.description, 400) || guide.basics.description,
-    audience: cleanText(brief.audience, 200) || guide.basics.audience,
-    voice: cleanText(brief.voice, 400) || guide.basics.voice,
+    name: text(brief.name, 60, guide.basics.name) || guide.basics.name,
+    description: text(brief.description, 400, guide.basics.description),
+    audience: text(brief.audience, 200, guide.basics.audience),
+    voice: text(brief.voice, 400, guide.basics.voice),
+    personality: list(brief.personality, 6, 40, guide.basics.personality),
+    writingDo: list(brief.writingDo, 8, 120, guide.basics.writingDo),
+    writingDont: list(brief.writingDont, 8, 120, guide.basics.writingDont),
   };
-  const personality = cleanList(brief.personality, 6, 40);
-  const writingDo = cleanList(brief.writingDo, 8);
-  const writingDont = cleanList(brief.writingDont, 8);
-  if (personality.length > 0) guide.basics.personality = personality;
-  if (writingDo.length > 0) guide.basics.writingDo = writingDo;
-  if (writingDont.length > 0) guide.basics.writingDont = writingDont;
 
   if (brief.colors) {
     guide.colors = {
@@ -213,13 +220,18 @@ export function applyBrief(brief: Brief, base?: Guide): BriefResult {
 
   const fixed = fixContrast(guide);
   const fixes = formatFixes(fixed.fixes);
+  const remaining = fixed.remaining.length;
   if (fixes.length > 0) {
     warnings.push(
       `Contrast repair moved ${fixes.length} role reference${fixes.length === 1 ? "" : "s"}: ${fixes.join("; ")}.${
-        fixed.remaining.length > 0
-          ? ` ${fixed.remaining.length} pair${fixed.remaining.length === 1 ? "" : "s"} still fail — reconsider the base colors.`
+        remaining > 0
+          ? ` ${remaining} pair${remaining === 1 ? "" : "s"} still fail and could not be repaired automatically — change the base colors.`
           : ""
       }`,
+    );
+  } else if (remaining > 0) {
+    warnings.push(
+      `${remaining} contrast pair${remaining === 1 ? "" : "s"} fail and could not be repaired automatically (a role points at white or black). Set those roles to palette steps, or change the base colors.`,
     );
   }
 
