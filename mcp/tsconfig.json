@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": ["node"]
+  },
+  "include": [
+    "src",
+    "../src/lib",
+    "../src/model",
+    "../src/generators",
+    "../src/data/google-fonts.json"
+  ],
+  "exclude": ["../src/**/*.test.ts", "../src/**/*.test.tsx"]
+}
