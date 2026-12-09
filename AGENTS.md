@@ -6,6 +6,8 @@ Context for AI coding agents working in this repo. Human-facing overview: [READM
 
 A client-side React + Ant Design wizard that builds a brand styleguide and exports an agent-oriented `STYLEGUIDE.md`, `tokens.css`, a Tailwind v4/v3 theme, and DTCG `tokens.json`. There is no backend. Guides live in `localStorage`. The app deploys to GitHub Pages as a PWA.
 
+`mcp/` is the same engine as an MCP server, so a coding agent can build a guide for the repo it is already in. It imports `src/lib`, `src/model` and `src/generators` directly — never copy token logic into it. See [mcp/README.md](mcp/README.md).
+
 ## Layout
 
 ```
@@ -30,6 +32,14 @@ src/
   pages/                GuideList, Wizard, ImportShared, NotFound
   test/                 Test helpers (renderAt, seedGuide, renderStep, MockColorPicker)
   data/google-fonts.json  Committed Google Fonts snapshot, lazy-loaded
+mcp/
+  tsconfig.json         Typecheck config (includes only what the server imports from src/)
+  src/server.ts          Tool registration and argument schemas (zod), tool results
+  src/brief.ts           Brief → guide: presets, colours, font validation, radius/density, warnings
+  src/contrastFix.ts     Role repair: nearest passing step, fill moves for onPrimary/primary
+  src/store.ts           Session guide store, project-file import, file generation
+  src/preview.ts         Token-only sample page HTML
+  test.ts                End-to-end test over stdio (`npm run mcp:test`)
 ```
 
 ## Commands
@@ -44,6 +54,10 @@ npm run format          # oxfmt (write)
 npm run format:check    # oxfmt (check)
 npm run build           # tsc -b && vite build
 npm run fonts           # refresh the Google Fonts snapshot (network)
+npm run mcp             # MCP server over stdio, from source
+npm run mcp:typecheck   # typecheck mcp/ (includes the src/ modules it imports)
+npm run mcp:test        # end-to-end MCP test: spawns the real server and runs the agent flow
+npm run mcp:build       # bundle to mcp/dist/server.mjs for MCP hosts
 ```
 
 The Husky pre-push hook runs `lint`, `format:check` and `test:coverage`. CI (`.github/workflows/pages.yml`) runs those plus `build` on every PR and deploys `main` to GitHub Pages.
@@ -59,6 +73,10 @@ The Husky pre-push hook runs `lint`, `format:check` and `test:coverage`. CI (`.g
 - **Treat guides as untrusted input.** Share links and imported files are attacker-controllable. Anything written into generated code goes through `commentSafe` / `cssValueSafe` / `safeVars` in `lib/tokens.ts` (Tailwind v3 and DTCG output are `JSON.stringify`'d). `normalizeGuide` only keeps a logo preview that is an inline base64 image, and share links never carry one.
 - Wrap `localStorage` access in try/catch (see `lib/storage.ts`).
 - Formatting is oxfmt; snapshots and the fonts JSON are excluded from it.
+- **The MCP server owns no token logic.** `mcp/` composes `src/lib`, `src/model` and `src/generators`. A token, role or generator change lands in `src/` and gets picked up by both the wizard and the server; the server only adds brief parsing, contrast repair, the sample page and file writing.
+- **MCP validation is two-layered.** Loose values an agent can get wrong (preset, font name, hex, radius/density words) are accepted and reported as warnings in the tool result; fixed domains (WCAG target, Tailwind mode) are zod enums the SDK rejects before the handler. Keep that split when adding a field.
+- **MCP guides are untrusted too.** `import_project` goes through `normalizeGuide`. `write_files` resolves paths against the host's cwd and only writes file names it generates.
+- The MCP server is outside the browser bundle and the 100% coverage thresholds (`mcp/` isn't in `src/`). `npm run mcp:test` is its suite — extend it whenever a tool changes.
 
 ## Gotchas
 
