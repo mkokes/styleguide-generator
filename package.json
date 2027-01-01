@@ -24,7 +24,7 @@
     "@ant-design/icons": "^6.3.4",
     "@fontsource/inter": "^5.3.2",
     "@fontsource/jetbrains-mono": "^5.3.1",
-    "@fontsource/poppins": "^5.3.1",
+    "@fontsource/poppins": "^6.0.0",
     "antd": "^6.7.4",
     "culori": "^4.0.2",
     "fflate": "^0.8.4",
